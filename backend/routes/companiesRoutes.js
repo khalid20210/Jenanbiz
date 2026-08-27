@@ -1,13 +1,13 @@
 ﻿const express = require('express');
 const db = require('../database');
-const { adminMiddleware, authMiddleware } = require('../middleware/authMiddleware');
+const { adminMiddleware, authMiddleware, hasAnyPermission, hasPermission } = require('../middleware/authMiddleware');
 
 const router = express.Router();
 
 const PRODUCT_TYPES = ['كاش', 'نقاط بيع', 'عقار', 'تمويل شخصي', 'أسطول', 'رهن', 'تمويل تجاري'];
 
 // ===== CONTACTS =====
-router.get('/contacts', adminMiddleware, async (req, res) => {
+router.get('/contacts', hasAnyPermission(['manage_funding', 'send_to_funding']), async (req, res) => {
   try {
     const { entity_id } = req.query;
     let contacts;
@@ -20,7 +20,7 @@ router.get('/contacts', adminMiddleware, async (req, res) => {
   } catch (err) { res.status(500).json({ error: 'خطأ في استرجاع جهات الاتصال' }); }
 });
 
-router.post('/contacts', adminMiddleware, async (req, res) => {
+router.post('/contacts', hasPermission('manage_funding'), async (req, res) => {
   try {
     const { funding_entity_id, name, phone, product_types, notes } = req.body;
     if (!funding_entity_id || !name?.trim()) return res.status(400).json({ error: 'الجهة التمويلية والاسم مطلوبان' });
@@ -31,7 +31,7 @@ router.post('/contacts', adminMiddleware, async (req, res) => {
   } catch (err) { res.status(500).json({ error: 'خطأ في الإضافة' }); }
 });
 
-router.put('/contacts/:id', adminMiddleware, async (req, res) => {
+router.put('/contacts/:id', hasPermission('manage_funding'), async (req, res) => {
   try {
     const { name, phone, product_types, notes, is_active, funding_entity_id } = req.body;
     const contact = await db.prepare('SELECT * FROM funding_entity_contacts WHERE id = ?').get(req.params.id);
@@ -45,7 +45,7 @@ router.put('/contacts/:id', adminMiddleware, async (req, res) => {
   } catch (err) { res.status(500).json({ error: 'خطأ في التحديث' }); }
 });
 
-router.delete('/contacts/:id', adminMiddleware, async (req, res) => {
+router.delete('/contacts/:id', hasPermission('manage_funding'), async (req, res) => {
   try {
     await db.prepare('DELETE FROM funding_entity_contacts WHERE id = ?').run(req.params.id);
     res.json({ message: 'تم الحذف' });
@@ -55,7 +55,7 @@ router.delete('/contacts/:id', adminMiddleware, async (req, res) => {
 router.get('/product-types', authMiddleware, (req, res) => { res.json(PRODUCT_TYPES); });
 
 // ===== COMPANIES =====
-router.get('/companies', adminMiddleware, async (req, res) => {
+router.get('/companies', hasPermission('manage_establishments'), async (req, res) => {
   try {
     const { search } = req.query;
     let query = `SELECT c.*, u.name as employee_name, u.phone as employee_phone, r.status as request_status, r.funding_entity_id, fe.name as funding_entity_name FROM companies c LEFT JOIN users u ON c.user_id = u.id LEFT JOIN requests r ON c.request_id = r.id LEFT JOIN funding_entities fe ON r.funding_entity_id = fe.id`;
@@ -67,7 +67,7 @@ router.get('/companies', adminMiddleware, async (req, res) => {
   } catch (err) { res.status(500).json({ error: 'خطأ في استرجاع المنشآت' }); }
 });
 
-router.post('/companies', adminMiddleware, async (req, res) => {
+router.post('/companies', hasPermission('manage_establishments'), async (req, res) => {
   try {
     const { company_name, owner_name, owner_phone, entity_type } = req.body;
     if (!company_name?.trim()) return res.status(400).json({ error: 'اسم المنشأة مطلوب' });
@@ -76,7 +76,7 @@ router.post('/companies', adminMiddleware, async (req, res) => {
   } catch (err) { res.status(500).json({ error: 'خطأ في إضافة المنشأة' }); }
 });
 
-router.put('/companies/:id', adminMiddleware, async (req, res) => {
+router.put('/companies/:id', hasPermission('manage_establishments'), async (req, res) => {
   try {
     const { company_name, owner_name, owner_phone, entity_type } = req.body;
     await db.prepare(`UPDATE companies SET company_name = COALESCE(?, company_name), owner_name = COALESCE(?, owner_name), owner_phone = COALESCE(?, owner_phone), entity_type = COALESCE(?, entity_type), updated_at = NOW() WHERE id = ?`).run(company_name || null, owner_name || null, owner_phone || null, entity_type || null, req.params.id);
@@ -84,11 +84,28 @@ router.put('/companies/:id', adminMiddleware, async (req, res) => {
   } catch (err) { res.status(500).json({ error: 'خطأ في التحديث' }); }
 });
 
-router.delete('/companies/:id', adminMiddleware, async (req, res) => {
+router.post('/companies/bulk-delete', hasPermission('manage_establishments'), async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(Number).filter(Boolean) : [];
+    if (ids.length === 0) return res.status(400).json({ error: 'لم يتم تحديد منشآت للحذف' });
+
+    let deletedCount = 0;
+
+    for (const id of ids) {
+      const company = await db.prepare('SELECT id FROM companies WHERE id = ?').get(id);
+      if (!company) continue;
+      await db.prepare('DELETE FROM companies WHERE id = ?').run(id);
+      deletedCount += 1;
+    }
+
+    res.json({ message: `تم حذف ${deletedCount} منشأة`, deletedCount });
+  } catch (err) { res.status(500).json({ error: 'خطأ في الحذف الجماعي' }); }
+});
+
+router.delete('/companies/:id', hasPermission('manage_establishments'), async (req, res) => {
   try {
     const company = await db.prepare('SELECT id, user_id FROM companies WHERE id = ?').get(req.params.id);
     if (!company) return res.status(404).json({ error: 'المنشأة غير موجودة' });
-    if (company.user_id) return res.status(403).json({ error: 'لا يمكن حذف هذه المنشأة لأنها مضافة من قِبل موظف' });
     await db.prepare('DELETE FROM companies WHERE id = ?').run(req.params.id);
     res.json({ message: 'تم الحذف' });
   } catch (err) { res.status(500).json({ error: 'خطأ في الحذف' }); }
@@ -176,11 +193,11 @@ router.post('/establishments', authMiddleware, async (req, res) => {
 
 router.delete('/establishments/:id', authMiddleware, async (req, res) => {
   try {
-    const company = await db.prepare('SELECT id, user_id FROM companies WHERE id = ?').get(req.params.id);
-    if (!company) return res.status(404).json({ error: 'المنشأة غير موجودة' });
-    if (req.user.role !== 'admin' && company.user_id !== req.user.id) {
-      return res.status(403).json({ error: 'لا يمكنك حذف هذه المنشأة' });
+    if (req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'حذف المنشآت متاح للمدير فقط' });
     }
+    const company = await db.prepare('SELECT id FROM companies WHERE id = ?').get(req.params.id);
+    if (!company) return res.status(404).json({ error: 'المنشأة غير موجودة' });
     await db.prepare('DELETE FROM companies WHERE id = ?').run(req.params.id);
     res.json({ message: 'تم الحذف' });
   } catch (err) { res.status(500).json({ error: 'خطأ في الحذف' }); }

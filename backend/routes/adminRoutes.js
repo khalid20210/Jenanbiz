@@ -1,17 +1,145 @@
 ﻿const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const archiver = require('archiver');
 const db = require('../database');
-const { adminMiddleware } = require('../middleware/authMiddleware');
+const { adminMiddleware, hasPermission, hasAnyPermission } = require('../middleware/authMiddleware');
+const { createNotification, notifyAdmins } = require('../services/notificationService');
+const { ensureRequestDocuments } = require('../services/requestDocuments');
 
 const router = express.Router();
 
+const usersAccessMiddleware = hasAnyPermission(['manage_users', 'approve_users', 'manage_user_permissions']);
+
+function parseJsonArray(value) {
+  if (Array.isArray(value)) return value;
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (error) {
+    return [];
+  }
+}
+
+function parseObjectField(value) {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  if (!value) return {};
+
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (error) {
+    return {};
+  }
+}
+
+function isPrimaryAdminUser(user = {}) {
+  const primaryAdminEmail = (process.env.PRIMARY_ADMIN_EMAIL || '').trim().toLowerCase();
+  if (!primaryAdminEmail || !user || !user.email) return false;
+  return String(user.email).trim().toLowerCase() === primaryAdminEmail;
+}
+
+function canDeleteAdminUsers(user = {}) {
+  return user.role === 'admin' || (Array.isArray(user.permissions) && user.permissions.includes('delete_admins'));
+}
+
+function parseRequestRow(request = null) {
+  if (!request) return request;
+  return {
+    ...request,
+    product_details: parseObjectField(request.product_details),
+  };
+}
+
+function sanitizeArchiveName(value = '') {
+  return String(value || '')
+    .replace(/[\\/:*?"<>|]+/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim() || 'file';
+}
+
+async function createZipArchive(zipPath, entries) {
+  await new Promise((resolve, reject) => {
+    const output = fs.createWriteStream(zipPath);
+    const archive = archiver('zip', { zlib: { level: 9 } });
+
+    output.on('close', resolve);
+    output.on('error', reject);
+    archive.on('error', reject);
+
+    archive.pipe(output);
+    for (const entry of entries) {
+      archive.file(entry.path, { name: entry.name });
+    }
+    archive.finalize();
+  });
+}
+
+async function ensureFundingPackageForRequest(request) {
+  if (request.complete_file_path && fs.existsSync(request.complete_file_path)) {
+    return {
+      filePath: request.complete_file_path,
+      fileName: request.complete_file_name || path.basename(request.complete_file_path),
+    };
+  }
+
+  const [documents, bankStatements, accountStatements, taxDocuments] = await Promise.all([
+    db.prepare('SELECT file_path, file_name, document_name FROM request_documents WHERE request_id = ? AND file_path IS NOT NULL ORDER BY id').all(request.id),
+    db.prepare('SELECT file_path, file_name FROM bank_statements WHERE request_id = ? AND file_path IS NOT NULL ORDER BY uploaded_at').all(request.id),
+    db.prepare('SELECT file_path, file_name FROM account_statements WHERE request_id = ? AND file_path IS NOT NULL ORDER BY uploaded_at').all(request.id),
+    db.prepare('SELECT file_path, file_name FROM tax_documents WHERE request_id = ? AND file_path IS NOT NULL ORDER BY uploaded_at').all(request.id),
+  ]);
+
+  const entries = [];
+  const pushEntries = (items, category) => {
+    for (const item of items) {
+      if (!item.file_path || !fs.existsSync(item.file_path)) continue;
+      entries.push({
+        path: item.file_path,
+        name: `${category}/${sanitizeArchiveName(item.file_name || item.document_name || path.basename(item.file_path))}`,
+      });
+    }
+  };
+
+  pushEntries(documents, 'المستندات');
+  pushEntries(bankStatements, 'الكشوفات البنكية');
+  pushEntries(accountStatements, 'القوائم الحسابية');
+  pushEntries(taxDocuments, 'الوثائق الضريبية');
+
+  if (entries.length === 0) return null;
+  if (entries.length === 1 && String(entries[0].path).toLowerCase().endsWith('.zip')) {
+    return {
+      filePath: entries[0].path,
+      fileName: entries[0].name,
+    };
+  }
+
+  const uploadsDir = path.join(__dirname, '../uploads/complete-files');
+  if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
+
+  const zipName = `request-${request.id}-${Date.now()}.zip`;
+  const zipPath = path.join(uploadsDir, zipName);
+  await createZipArchive(zipPath, entries);
+
+  await db.prepare('UPDATE requests SET complete_file_path = ?, complete_file_name = ?, updated_at = NOW() WHERE id = ?')
+    .run(zipPath, zipName, request.id);
+
+  return {
+    filePath: zipPath,
+    fileName: zipName,
+  };
+}
+
 // ===== USERS =====
-router.post('/users', adminMiddleware, async (req, res) => {
+router.post('/users', hasPermission('manage_users'), async (req, res) => {
   try {
     const bcrypt = require('bcryptjs');
     const { name, email, role, phone, partner_type, password } = req.body;
     if (!name || !name.trim()) return res.status(400).json({ error: 'الاسم مطلوب' });
     if (!email || !email.trim()) return res.status(400).json({ error: 'البريد مطلوب' });
     if (!password || password.length < 6) return res.status(400).json({ error: 'كلمة المرور يجب أن تكون 6 أحرف على الأقل' });
+    if (role === 'admin' && req.user.role !== 'admin') return res.status(403).json({ error: 'إنشاء مدير جديد متاح للمدير فقط' });
     const dup = await db.prepare('SELECT id FROM users WHERE email = ?').get(email.trim().toLowerCase());
     if (dup) return res.status(400).json({ error: 'البريد الإلكتروني مستخدم مسبقاً' });
     const hashed = await bcrypt.hash(password, 10);
@@ -25,10 +153,12 @@ router.post('/users', adminMiddleware, async (req, res) => {
   }
 });
 
-router.get('/users', adminMiddleware, async (req, res) => {
+router.get('/users', usersAccessMiddleware, async (req, res) => {
   try {
     const users = await db.prepare(
-      'SELECT id, name, email, role, partner_type, status, phone, created_at FROM users ORDER BY created_at DESC'
+      `SELECT u.id, u.name, u.email, u.role, u.partner_type, u.status, u.phone, u.created_at
+       FROM users u
+       ORDER BY u.created_at DESC`
     ).all();
     res.json(users);
   } catch (err) {
@@ -37,7 +167,7 @@ router.get('/users', adminMiddleware, async (req, res) => {
   }
 });
 
-router.get('/users/pending-count', adminMiddleware, async (req, res) => {
+router.get('/users/pending-count', hasPermission('approve_users'), async (req, res) => {
   try {
     const row = await db.prepare("SELECT COUNT(*) as count FROM users WHERE status = 'pending'").get();
     res.json({ count: row.count });
@@ -46,14 +176,17 @@ router.get('/users/pending-count', adminMiddleware, async (req, res) => {
   }
 });
 
-router.put('/users/:id', adminMiddleware, async (req, res) => {
+router.put('/users/:id', hasPermission('manage_users'), async (req, res) => {
   try {
     const user = await db.prepare('SELECT role FROM users WHERE id = ?').get(req.params.id);
     if (!user) return res.status(404).json({ error: 'المستخدم غير موجود' });
     const { name, email, role, phone, partner_type } = req.body;
     if (!name || !name.trim()) return res.status(400).json({ error: 'الاسم مطلوب' });
     if (!email || !email.trim()) return res.status(400).json({ error: 'البريد مطلوب' });
-    if (user.role === 'admin' && role && role !== 'admin') return res.status(403).json({ error: 'لا يمكن تغيير دور الأدمن' });
+    if (role === 'admin' && req.user.role !== 'admin') return res.status(403).json({ error: 'تعيين دور المدير متاح للمدير فقط' });
+    if (Number(req.params.id) === Number(req.user.id) && role && role !== user.role) {
+      return res.status(403).json({ error: 'لا يمكنك تغيير دور حسابك الحالي من هنا' });
+    }
     const dup = await db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').get(email.trim().toLowerCase(), req.params.id);
     if (dup) return res.status(400).json({ error: 'البريد الإلكتروني مستخدم مسبقاً' });
     await db.prepare('UPDATE users SET name = ?, email = ?, role = ?, phone = ?, partner_type = ? WHERE id = ?')
@@ -65,14 +198,37 @@ router.put('/users/:id', adminMiddleware, async (req, res) => {
   }
 });
 
-router.put('/users/:id/status', adminMiddleware, async (req, res) => {
+router.put('/users/:id/status', hasPermission('approve_users'), async (req, res) => {
   try {
     const { status } = req.body;
     if (!['approved', 'blocked', 'pending'].includes(status)) return res.status(400).json({ error: 'حالة غير صحيحة' });
-    const user = await db.prepare('SELECT role FROM users WHERE id = ?').get(req.params.id);
+    const user = await db.prepare('SELECT id, name, role FROM users WHERE id = ?').get(req.params.id);
     if (!user) return res.status(404).json({ error: 'المستخدم غير موجود' });
     if (user.role === 'admin') return res.status(403).json({ error: 'لا يمكن تغيير حالة الأدمن' });
     await db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, req.params.id);
+
+    const statusPayload = {
+      approved: {
+        type: 'success',
+        title: 'تم اعتماد حسابك',
+        body: 'يمكنك الآن تسجيل الدخول واستخدام المنصة.',
+        link: '/dashboard',
+      },
+      blocked: {
+        type: 'warning',
+        title: 'تم حظر حسابك',
+        body: 'تم تغيير حالة حسابك إلى محظور. تواصل مع الإدارة للمراجعة.',
+        link: '/dashboard',
+      },
+      pending: {
+        type: 'update',
+        title: 'تمت إعادة حسابك للمراجعة',
+        body: 'حسابك عاد إلى حالة المراجعة مؤقتاً.',
+        link: '/dashboard',
+      },
+    };
+
+    await createNotification(user.id, statusPayload[status]);
     res.json({ message: 'تم تحديث الحالة بنجاح' });
   } catch (err) {
     console.error(err);
@@ -80,20 +236,58 @@ router.put('/users/:id/status', adminMiddleware, async (req, res) => {
   }
 });
 
-router.delete('/users/:id', adminMiddleware, async (req, res) => {
+router.delete('/users/:id', hasPermission('manage_users'), async (req, res) => {
   try {
-    const user = await db.prepare('SELECT role FROM users WHERE id = ?').get(req.params.id);
+    const user = await db.prepare('SELECT id, role, email FROM users WHERE id = ?').get(req.params.id);
     if (!user) return res.status(404).json({ error: 'المستخدم غير موجود' });
-    if (user.role === 'admin') return res.status(403).json({ error: 'لا يمكن حذف الأدمن' });
+
+    const isPrimaryAdmin = isPrimaryAdminUser(user);
+    const requesterCanDeleteAdmins = canDeleteAdminUsers(req.user);
+
+    if (user.role === 'admin' && !requesterCanDeleteAdmins) {
+      return res.status(403).json({ error: 'لا تملك صلاحية حذف الأدمن' });
+    }
+
+    if (Number(req.params.id) === Number(req.user.id) && !isPrimaryAdmin) {
+      return res.status(403).json({ error: 'لا يمكنك حذف حسابك الحالي' });
+    }
+
     await db.prepare('DELETE FROM users WHERE id = ?').run(req.params.id);
-    res.json({ message: 'تم حذف المستخدم' });
+    res.json({ message: isPrimaryAdmin ? 'تم حذف الحساب الأساسي بنجاح' : 'تم حذف المستخدم' });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'خطأ في الحذف' });
   }
 });
 
-router.put('/users/:id/password', adminMiddleware, async (req, res) => {
+router.post('/users/bulk-delete', hasPermission('manage_users'), async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(Number).filter(Boolean) : [];
+    if (ids.length === 0) return res.status(400).json({ error: 'لم يتم تحديد مستخدمين للحذف' });
+
+    let deletedCount = 0;
+    const requesterCanDeleteAdmins = canDeleteAdminUsers(req.user);
+
+    for (const id of ids) {
+      const user = await db.prepare('SELECT id, role, email FROM users WHERE id = ?').get(id);
+      if (!user) continue;
+
+      const isPrimaryAdmin = isPrimaryAdminUser(user);
+      if (user.role === 'admin' && !requesterCanDeleteAdmins) continue;
+      if (Number(id) === Number(req.user.id) && !isPrimaryAdmin) continue;
+
+      await db.prepare('DELETE FROM users WHERE id = ?').run(id);
+      deletedCount += 1;
+    }
+
+    res.json({ message: `تم حذف ${deletedCount} مستخدم`, deletedCount });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'خطأ في الحذف الجماعي' });
+  }
+});
+
+router.put('/users/:id/password', hasPermission('manage_users'), async (req, res) => {
   try {
     const bcrypt = require('bcryptjs');
     const { password } = req.body;
@@ -110,7 +304,7 @@ router.put('/users/:id/password', adminMiddleware, async (req, res) => {
 });
 
 // ===== REQUESTS =====
-router.get('/requests', adminMiddleware, async (req, res) => {
+router.get('/requests', hasPermission('view_all_requests'), async (req, res) => {
   try {
     const requests = await db.prepare(`
       SELECT r.*, u.name as user_name, u.phone as user_phone,
@@ -120,24 +314,26 @@ router.get('/requests', adminMiddleware, async (req, res) => {
       LEFT JOIN funding_entities fe ON r.funding_entity_id = fe.id
       ORDER BY r.updated_at DESC
     `).all();
-    res.json(requests);
+    res.json((requests || []).map(parseRequestRow));
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'خطأ في استرجاع الطلبات' });
   }
 });
 
-router.get('/requests/:id', adminMiddleware, async (req, res) => {
+router.get('/requests/:id', hasPermission('view_all_requests'), async (req, res) => {
   try {
     const request = await db.prepare(`
-      SELECT r.*, u.name as user_name, u.phone as user_phone, u.email as user_email,
-             fe.name as funding_entity_name, fe.whatsapp_number as fe_whatsapp
+            SELECT r.*, u.name as user_name, u.phone as user_phone, u.email as user_email,
+              fe.name as funding_entity_name, fe.whatsapp_number as fe_whatsapp,
+              fe.required_documents as fe_required_docs
       FROM requests r
       LEFT JOIN users u ON r.user_id = u.id
       LEFT JOIN funding_entities fe ON r.funding_entity_id = fe.id
       WHERE r.id = ?
     `).get(req.params.id);
     if (!request) return res.status(404).json({ error: 'الطلب غير موجود' });
+    await ensureRequestDocuments(req.params.id, request);
     const [bankStatements, accountStatements, taxDocuments, documents, statusHistory] = await Promise.all([
       db.prepare('SELECT * FROM bank_statements WHERE request_id = ? ORDER BY uploaded_at').all(req.params.id),
       db.prepare('SELECT * FROM account_statements WHERE request_id = ? ORDER BY id').all(req.params.id),
@@ -149,20 +345,22 @@ router.get('/requests/:id', adminMiddleware, async (req, res) => {
     ]);
     let analysisResult = {};
     try { analysisResult = JSON.parse(request.analysis_result || '{}'); } catch (e) {}
-    res.json({ ...request, analysis_result: analysisResult, bank_statements: bankStatements, account_statements: accountStatements, tax_documents: taxDocuments, documents, status_history: statusHistory });
+    res.json({ ...parseRequestRow(request), analysis_result: analysisResult, bank_statements: bankStatements, account_statements: accountStatements, tax_documents: taxDocuments, documents, status_history: statusHistory });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'خطأ' });
   }
 });
 
-router.put('/requests/:id/status', adminMiddleware, async (req, res) => {
+router.put('/requests/:id/status', hasPermission('update_request_status'), async (req, res) => {
   try {
     const { status, note, rejection_reason } = req.body;
     const validStatuses = ['draft','bank_uploaded','analyzing','analyzed','docs_pending','docs_ready',
       'contract_submitted','forms_ready','forms_sent','file_submitted','missing','missing_submitted',
       'contract_received','submitted','approved','transferred','fees_received','rejected'];
     if (!validStatuses.includes(status)) return res.status(400).json({ error: 'حالة غير صحيحة' });
+    const request = await db.prepare('SELECT id, user_id, company_name FROM requests WHERE id = ?').get(req.params.id);
+    if (!request) return res.status(404).json({ error: 'الطلب غير موجود' });
     if (status === 'rejected' && rejection_reason) {
       await db.prepare("UPDATE requests SET status = ?, rejection_reason = ?, updated_at = NOW() WHERE id = ?")
         .run(status, rejection_reason, req.params.id);
@@ -171,6 +369,34 @@ router.put('/requests/:id/status', adminMiddleware, async (req, res) => {
     }
     await db.prepare('INSERT INTO status_history (request_id, status, note, created_by) VALUES (?, ?, ?, ?)')
       .run(req.params.id, status, note || rejection_reason || null, req.user.id);
+
+    const statusLabels = {
+      draft: 'مسودة',
+      bank_uploaded: 'كشف مرفوع',
+      analyzing: 'قيد التحليل',
+      analyzed: 'تم التحليل',
+      docs_pending: 'وثائق ناقصة',
+      docs_ready: 'الوثائق جاهزة',
+      contract_submitted: 'العقد مُرسل',
+      forms_ready: 'النماذج جاهزة',
+      forms_sent: 'النماذج مرسلة',
+      file_submitted: 'الملف مقدم',
+      missing: 'نواقص',
+      missing_submitted: 'تم استكمال النواقص',
+      contract_received: 'تم استلام العقد',
+      submitted: 'تم تقديمه للجهة',
+      approved: 'تمت الموافقة',
+      transferred: 'تم التحويل',
+      fees_received: 'تم استلام العمولة',
+      rejected: 'مرفوض',
+    };
+
+    await createNotification(request.user_id, {
+      type: status === 'rejected' ? 'warning' : status === 'approved' || status === 'fees_received' ? 'success' : 'update',
+      title: `تحديث على طلب ${request.company_name}`,
+      body: `${statusLabels[status] || status}${note || rejection_reason ? ` - ${note || rejection_reason}` : ''}`,
+      link: `/requests?view=${request.id}`,
+    });
     res.json({ message: 'تم تحديث حالة الطلب' });
   } catch (err) {
     console.error(err);
@@ -178,17 +404,26 @@ router.put('/requests/:id/status', adminMiddleware, async (req, res) => {
   }
 });
 
-router.post('/requests/:id/send-missing', adminMiddleware, async (req, res) => {
+router.post('/requests/:id/send-missing', hasPermission('send_missing_docs'), async (req, res) => {
   try {
     const { missing_items, note } = req.body;
     if (!missing_items || !Array.isArray(missing_items) || missing_items.length === 0)
       return res.status(400).json({ error: 'قائمة النواقص مطلوبة' });
+    const request = await db.prepare('SELECT id, user_id, company_name FROM requests WHERE id = ?').get(req.params.id);
+    if (!request) return res.status(404).json({ error: 'الطلب غير موجود' });
     for (const item of missing_items) {
       await db.prepare("INSERT INTO request_documents (request_id, document_name, status) VALUES (?, ?, 'missing')").run(req.params.id, item);
     }
     await db.prepare("UPDATE requests SET status = 'missing', updated_at = NOW() WHERE id = ?").run(req.params.id);
     await db.prepare('INSERT INTO status_history (request_id, status, note, created_by) VALUES (?, ?, ?, ?)')
       .run(req.params.id, 'missing', `نواقص مطلوبة: ${missing_items.join('، ')}${note ? ' - ' + note : ''}`, req.user.id);
+
+    await createNotification(request.user_id, {
+      type: 'warning',
+      title: `نواقص مطلوبة لطلب ${request.company_name}`,
+      body: `${missing_items.join('، ')}${note ? ` - ${note}` : ''}`,
+      link: `/requests?view=${request.id}`,
+    });
     res.json({ message: 'تم إرسال النواقص للموظف' });
   } catch (err) {
     console.error(err);
@@ -196,7 +431,7 @@ router.post('/requests/:id/send-missing', adminMiddleware, async (req, res) => {
   }
 });
 
-router.get('/missing-requests', adminMiddleware, async (req, res) => {
+router.get('/missing-requests', hasPermission('send_missing_docs'), async (req, res) => {
   try {
     const missingByType = await db.prepare(`
       SELECT 'employees' as type, COUNT(DISTINCT r.user_id) as count, COUNT(r.id) as total_requests
@@ -213,7 +448,7 @@ router.get('/missing-requests', adminMiddleware, async (req, res) => {
   }
 });
 
-router.get('/missing-recipients/:type', adminMiddleware, async (req, res) => {
+router.get('/missing-recipients/:type', hasPermission('send_missing_docs'), async (req, res) => {
   try {
     const { type } = req.params;
     let query;
@@ -236,7 +471,7 @@ router.get('/missing-recipients/:type', adminMiddleware, async (req, res) => {
   }
 });
 
-router.get('/missing-requests/:userId', adminMiddleware, async (req, res) => {
+router.get('/missing-requests/:userId', hasPermission('send_missing_docs'), async (req, res) => {
   try {
     const requests = await db.prepare(`
       SELECT r.*, u.name as user_name, u.phone as user_phone, fe.name as funding_entity_name
@@ -255,7 +490,7 @@ router.get('/missing-requests/:userId', adminMiddleware, async (req, res) => {
   }
 });
 
-router.post('/send-missing-alert', adminMiddleware, async (req, res) => {
+router.post('/send-missing-alert', hasPermission('send_missing_docs'), async (req, res) => {
   try {
     const { recipient_id, request_id, missing_items, message, phone_number } = req.body;
     if (!recipient_id || !request_id || !missing_items || !phone_number)
@@ -287,7 +522,7 @@ router.post('/send-missing-alert', adminMiddleware, async (req, res) => {
   }
 });
 
-router.get('/pending-missing-alerts', adminMiddleware, async (req, res) => {
+router.get('/pending-missing-alerts', hasPermission('send_missing_docs'), async (req, res) => {
   try {
     const pending = await db.prepare(`
       SELECT a.*, u.name as recipient_name, r.company_name, r.status as request_status,
@@ -305,7 +540,7 @@ router.get('/pending-missing-alerts', adminMiddleware, async (req, res) => {
   }
 });
 
-router.post('/missing-alerts/:alertId/complete', adminMiddleware, async (req, res) => {
+router.post('/missing-alerts/:alertId/complete', hasPermission('send_missing_docs'), async (req, res) => {
   try {
     const alert = await db.prepare('SELECT * FROM missing_items_alerts WHERE id = ?').get(req.params.alertId);
     if (!alert) return res.status(404).json({ error: 'التنبيه غير موجود' });
@@ -321,7 +556,7 @@ router.post('/missing-alerts/:alertId/complete', adminMiddleware, async (req, re
   }
 });
 
-router.post('/missing-alerts/:alertId/send-reminder', adminMiddleware, async (req, res) => {
+router.post('/missing-alerts/:alertId/send-reminder', hasPermission('send_missing_docs'), async (req, res) => {
   try {
     const alert = await db.prepare('SELECT * FROM missing_items_alerts WHERE id = ?').get(req.params.alertId);
     if (!alert) return res.status(404).json({ error: 'التنبيه غير موجود' });
@@ -336,13 +571,13 @@ router.post('/missing-alerts/:alertId/send-reminder', adminMiddleware, async (re
   }
 });
 
-router.post('/requests/:id/assign-funding', adminMiddleware, async (req, res) => {
+router.post('/requests/:id/assign-funding', hasPermission('send_to_funding'), async (req, res) => {
   try {
     const { funding_entity_id, contact_id, note } = req.body;
     if (!funding_entity_id) return res.status(400).json({ error: 'الجهة التمويلية مطلوبة' });
     const [request, entity] = await Promise.all([
-      db.prepare('SELECT id FROM requests WHERE id = ?').get(req.params.id),
-      db.prepare('SELECT id, name FROM funding_entities WHERE id = ?').get(funding_entity_id),
+      db.prepare('SELECT id, user_id, company_name, complete_file_path, complete_file_name FROM requests WHERE id = ?').get(req.params.id),
+      db.prepare('SELECT id, name, whatsapp_number FROM funding_entities WHERE id = ?').get(funding_entity_id),
     ]);
     if (!request) return res.status(404).json({ error: 'الطلب غير موجود' });
     if (!entity) return res.status(404).json({ error: 'الجهة التمويلية غير موجودة' });
@@ -356,7 +591,28 @@ router.post('/requests/:id/assign-funding', adminMiddleware, async (req, res) =>
     const historyNote = [`تم إرسال الطلب إلى ${entity.name}`, contactName ? `المسؤول: ${contactName}` : null, note || null].filter(Boolean).join(' | ');
     await db.prepare('INSERT INTO status_history (request_id, status, note, created_by) VALUES (?, ?, ?, ?)')
       .run(req.params.id, 'submitted', historyNote, req.user.id);
-    res.json({ message: `تم إرسال الطلب إلى ${entity.name}` });
+    await createNotification(request.user_id, {
+      type: 'update',
+      title: `تم إرسال طلب ${request.company_name} للجهة التمويلية`,
+      body: historyNote,
+      link: `/requests?view=${request.id}`,
+    });
+
+    const packageInfo = await ensureFundingPackageForRequest(request);
+
+    const packageUrl = packageInfo?.filePath
+      ? `${req.protocol}://${req.get('host')}/uploads/${packageInfo.filePath.replace(/\\/g, '/').split('/uploads/').pop()}`
+      : null;
+    const whatsappNumber = String(entity.whatsapp_number || '').replace(/\D/g, '');
+    const whatsappUrl = whatsappNumber
+      ? `https://wa.me/${whatsappNumber}?text=${encodeURIComponent([`مرحباً، تم إرسال طلب ${request.company_name} إليكم.`, packageUrl ? `رابط الملف المضغوط: ${packageUrl}` : null, note || null].filter(Boolean).join('\n'))}`
+      : null;
+
+    res.json({
+      message: `تم إرسال الطلب إلى ${entity.name}`,
+      whatsapp_url: whatsappUrl,
+      package_url: packageUrl,
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'خطأ في الإرسال: ' + err.message });
@@ -364,11 +620,12 @@ router.post('/requests/:id/assign-funding', adminMiddleware, async (req, res) =>
 });
 
 // ===== FUNDING ENTITIES =====
-router.get('/funding-entities', adminMiddleware, async (req, res) => {
+router.get('/funding-entities', hasAnyPermission(['manage_funding', 'send_to_funding']), async (req, res) => {
   try {
     const entities = await db.prepare('SELECT * FROM funding_entities ORDER BY priority DESC').all();
     res.json(entities.map(e => ({
       ...e,
+      annual_deposit_amount: Number(e.annual_deposit_amount ?? e.min_deposit_transfer_amount ?? e.min_deposit_amount ?? e.min_pos_amount ?? 0),
       product_types: JSON.parse(e.product_types || '[]'),
       required_documents: JSON.parse(e.required_documents || '[]'),
       additional_whatsapp_numbers: JSON.parse(e.additional_whatsapp_numbers || '[]')
@@ -379,18 +636,19 @@ router.get('/funding-entities', adminMiddleware, async (req, res) => {
   }
 });
 
-router.post('/funding-entities', adminMiddleware, async (req, res) => {
+router.post('/funding-entities', hasPermission('manage_funding'), async (req, res) => {
   try {
     const { name, priority, min_pos_amount, min_deposit_amount, min_transfer_amount, min_months,
-      required_documents, notes, whatsapp_number, additional_whatsapp_numbers, product_types } = req.body;
+      annual_deposit_amount, required_documents, notes, whatsapp_number, additional_whatsapp_numbers, product_types } = req.body;
     if (!name || !name.trim()) return res.status(400).json({ error: 'اسم الجهة مطلوب' });
+    const normalizedAnnualDeposit = annual_deposit_amount ?? min_deposit_amount ?? min_pos_amount ?? 0;
     const result = await db.prepare(`
       INSERT INTO funding_entities (name, priority, min_pos_amount, min_deposit_amount, min_transfer_amount,
-        min_months, required_documents, notes, whatsapp_number, additional_whatsapp_numbers, product_types)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        min_months, required_documents, notes, whatsapp_number, additional_whatsapp_numbers, product_types, min_deposit_transfer_amount, annual_deposit_amount)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(name.trim(), priority || 0, min_pos_amount || 0, min_deposit_amount || 0, min_transfer_amount || 0,
       min_months || 6, JSON.stringify(required_documents || []), notes || '', whatsapp_number || '',
-      JSON.stringify(additional_whatsapp_numbers || []), JSON.stringify(product_types || []));
+      JSON.stringify(additional_whatsapp_numbers || []), JSON.stringify(product_types || []), normalizedAnnualDeposit || 0, normalizedAnnualDeposit || 0);
     res.status(201).json({ id: result.lastInsertRowid, message: 'تمت إضافة الجهة التمويلية' });
   } catch (err) {
     console.error(err);
@@ -398,15 +656,16 @@ router.post('/funding-entities', adminMiddleware, async (req, res) => {
   }
 });
 
-router.put('/funding-entities/:id', adminMiddleware, async (req, res) => {
+router.put('/funding-entities/:id', hasPermission('manage_funding'), async (req, res) => {
   try {
     const entity = await db.prepare('SELECT * FROM funding_entities WHERE id = ?').get(req.params.id);
     if (!entity) return res.status(404).json({ error: 'الجهة غير موجودة' });
     const { name, priority, min_pos_amount, min_deposit_amount, min_transfer_amount, min_months,
-      required_documents, notes, whatsapp_number, additional_whatsapp_numbers, product_types, is_active } = req.body;
+      annual_deposit_amount, required_documents, notes, whatsapp_number, additional_whatsapp_numbers, product_types, is_active } = req.body;
+    const normalizedAnnualDeposit = annual_deposit_amount ?? min_deposit_amount ?? min_pos_amount ?? entity.annual_deposit_amount ?? entity.min_deposit_transfer_amount ?? 0;
     await db.prepare(`UPDATE funding_entities SET name=?, priority=?, min_pos_amount=?, min_deposit_amount=?,
       min_transfer_amount=?, min_months=?, required_documents=?, notes=?, whatsapp_number=?,
-      additional_whatsapp_numbers=?, product_types=?, is_active=?, updated_at=NOW() WHERE id=?`
+      additional_whatsapp_numbers=?, product_types=?, min_deposit_transfer_amount=?, annual_deposit_amount=?, is_active=?, updated_at=NOW() WHERE id=?`
     ).run(name ?? entity.name, priority ?? entity.priority,
       min_pos_amount ?? entity.min_pos_amount, min_deposit_amount ?? entity.min_deposit_amount,
       min_transfer_amount ?? entity.min_transfer_amount, min_months ?? entity.min_months,
@@ -414,6 +673,8 @@ router.put('/funding-entities/:id', adminMiddleware, async (req, res) => {
       notes ?? entity.notes, whatsapp_number ?? entity.whatsapp_number,
       additional_whatsapp_numbers ? JSON.stringify(additional_whatsapp_numbers) : entity.additional_whatsapp_numbers,
       product_types ? JSON.stringify(product_types) : entity.product_types,
+      normalizedAnnualDeposit,
+      normalizedAnnualDeposit,
       is_active !== undefined ? (is_active ? 1 : 0) : entity.is_active, req.params.id);
     res.json({ message: 'تم تحديث الجهة التمويلية' });
   } catch (err) {
@@ -422,13 +683,34 @@ router.put('/funding-entities/:id', adminMiddleware, async (req, res) => {
   }
 });
 
-router.delete('/funding-entities/:id', adminMiddleware, async (req, res) => {
+router.delete('/funding-entities/:id', hasPermission('manage_funding'), async (req, res) => {
   try {
     await db.prepare('DELETE FROM funding_entities WHERE id = ?').run(req.params.id);
     res.json({ message: 'تم حذف الجهة التمويلية' });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'خطأ في الحذف' });
+  }
+});
+
+router.post('/funding-entities/bulk-delete', hasPermission('manage_funding'), async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(Number).filter(Boolean) : [];
+    if (ids.length === 0) return res.status(400).json({ error: 'لم يتم تحديد جهات تمويلية للحذف' });
+
+    let deletedCount = 0;
+
+    for (const id of ids) {
+      const entity = await db.prepare('SELECT id FROM funding_entities WHERE id = ?').get(id);
+      if (!entity) continue;
+      await db.prepare('DELETE FROM funding_entities WHERE id = ?').run(id);
+      deletedCount += 1;
+    }
+
+    res.json({ message: `تم حذف ${deletedCount} جهة تمويلية`, deletedCount });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'خطأ في الحذف الجماعي' });
   }
 });
 
@@ -440,7 +722,7 @@ router.get('/stats', adminMiddleware, async (req, res) => {
       db.prepare("SELECT COUNT(*) as c FROM users WHERE status='pending'").get(),
       db.prepare("SELECT COUNT(*) as c FROM requests WHERE status='file_submitted'").get(),
       db.prepare("SELECT COUNT(*) as c FROM requests WHERE status='approved'").get(),
-      db.prepare("SELECT COUNT(*) as c FROM requests WHERE status='fees_received'").get(),
+      db.prepare("SELECT COUNT(*) as c FROM requests WHERE status IN ('transferred','fees_received')").get(),
       db.prepare("SELECT COUNT(*) as c FROM requests WHERE status='missing'").get(),
     ]);
     res.json({ totalRequests: total.c, pendingUsers: pending.c, fileSubmitted: fileSubmitted.c, approved: approved.c, feesReceived: feesReceived.c, missing: missing.c });
@@ -456,7 +738,7 @@ router.get('/employees-with-requests', adminMiddleware, async (req, res) => {
       SELECT u.id as user_id, u.name as user_name, u.phone as user_phone, u.role, u.partner_type,
         COUNT(r.id) as active_requests_count
       FROM users u
-      LEFT JOIN requests r ON u.id = r.user_id AND r.status NOT IN ('approved','fees_received','rejected')
+      LEFT JOIN requests r ON u.id = r.user_id AND r.status NOT IN ('approved','transferred','fees_received','rejected')
       WHERE u.role IN ('employee','partner','company') AND u.status='approved'
       GROUP BY u.id HAVING COUNT(r.id) > 0 ORDER BY u.name
     `).all();
@@ -465,7 +747,7 @@ router.get('/employees-with-requests', adminMiddleware, async (req, res) => {
         SELECT r.id, r.company_name, r.owner_name, r.owner_phone, r.status, r.funding_type, r.updated_at,
           fe.name as funding_entity_name, fe.whatsapp_number as fe_whatsapp
         FROM requests r LEFT JOIN funding_entities fe ON r.funding_entity_id = fe.id
-        WHERE r.user_id = ? AND r.status NOT IN ('approved','fees_received','rejected')
+        WHERE r.user_id = ? AND r.status NOT IN ('approved','transferred','fees_received','rejected')
         ORDER BY r.updated_at DESC
       `).all(emp.user_id);
       return { ...emp, requests };
@@ -541,9 +823,19 @@ router.post('/permissions/reset', adminMiddleware, async (req, res) => {
       { key: 'send_missing_docs',     label: 'إرسال نواقص للموظف',          description: 'يستطيع طلب مستندات ناقصة من الموظف',            category: 'الطلبات' },
       { key: 'send_to_funding',       label: 'إرسال الملف للجهة التمويلية', description: 'يظهر له زر الإرسال عبر واتساب للجهة التمويلية', category: 'الإرسال' },
       { key: 'send_to_employee',      label: 'التواصل مع الموظف بالواتساب', description: 'يستطيع الضغط على زر واتساب الموظف',            category: 'الإرسال' },
+      { key: 'create_requests',       label: 'إنشاء الطلبات',               description: 'يستطيع إنشاء طلب جديد من الواجهة',            category: 'الطلبات' },
+      { key: 'delete_requests',       label: 'حذف الطلبات',                 description: 'يستطيع حذف الطلبات نهائياً أو اعتماد حذفها',   category: 'الطلبات' },
       { key: 'approve_users',         label: 'الموافقة على المستخدمين',      description: 'يستطيع تفعيل أو حظر المستخدمين الجدد',         category: 'المستخدمون' },
+      { key: 'manage_users',          label: 'إدارة المستخدمين',            description: 'يستطيع إنشاء وتعديل وحذف المستخدمين غير الأدمن', category: 'المستخدمون' },
+      { key: 'manage_user_permissions', label: 'إدارة صلاحيات المستخدمين', description: 'يستطيع منح وسحب الصلاحيات للمستخدمين',        category: 'المستخدمون' },
+      { key: 'delete_admins',         label: 'حذف الأدمن',                description: 'يستطيع حذف حسابات الأدمن بما فيها الأدمن الأساسي', category: 'المستخدمون' },
       { key: 'manage_funding',        label: 'إدارة الجهات التمويلية',       description: 'يستطيع إضافة وتعديل وحذف الجهات التمويلية',    category: 'الجهات التمويلية' },
       { key: 'manage_settings',       label: 'الوصول للإعدادات',             description: 'يستطيع تعديل إعدادات المنصة والذكاء الاصطناعي', category: 'الإعدادات' },
+      { key: 'manage_establishments', label: 'إدارة المنشآت',               description: 'يستطيع عرض وإضافة وتعديل وحذف المنشآت',        category: 'المنشآت' },
+      { key: 'view_attendance_admin', label: 'عرض سجل الحضور',              description: 'يستطيع مشاهدة سجلات حضور الموظفين',           category: 'الحضور' },
+      { key: 'delete_attendance_records', label: 'حذف سجلات الحضور',       description: 'يستطيع حذف سجلات حضور الموظفين',              category: 'الحضور' },
+      { key: 'view_performance',      label: 'عرض تحليل الأداء',            description: 'يستطيع مشاهدة تقارير أداء الموظفين',          category: 'التقارير' },
+      { key: 'view_reports',          label: 'عرض التقارير',                description: 'يستطيع مشاهدة التقارير والتحليلات',            category: 'التقارير' },
     ];
     for (const p of defaultPermissions) {
       await db.prepare('INSERT INTO permissions (key, label, description, category) VALUES (?,?,?,?) ON CONFLICT (key) DO NOTHING')
@@ -557,7 +849,7 @@ router.post('/permissions/reset', adminMiddleware, async (req, res) => {
   }
 });
 
-router.get('/permissions', adminMiddleware, async (req, res) => {
+router.get('/permissions', hasPermission('manage_user_permissions'), async (req, res) => {
   try {
     const permissions = await db.prepare('SELECT * FROM permissions ORDER BY category, label').all();
     res.json(permissions);
@@ -594,32 +886,43 @@ router.delete('/permissions/:key', adminMiddleware, async (req, res) => {
   }
 });
 
-router.get('/users/:id/permissions', adminMiddleware, async (req, res) => {
+router.get('/users/:id/permissions', hasPermission('manage_user_permissions'), async (req, res) => {
   try {
-    const user = await db.prepare('SELECT id, name, role FROM users WHERE id = ?').get(req.params.id);
+    const user = await db.prepare('SELECT id, name, role, revoked_permissions FROM users WHERE id = ?').get(req.params.id);
     if (!user) return res.status(404).json({ error: 'المستخدم غير موجود' });
     const [allPermissions, userPerms] = await Promise.all([
       db.prepare('SELECT * FROM permissions ORDER BY category, label').all(),
       db.prepare('SELECT permission_key FROM user_permissions WHERE user_id = ?').all(req.params.id),
     ]);
     const userPermKeys = userPerms.map(p => p.permission_key);
-    res.json({ user, all_permissions: allPermissions, user_permissions: userPermKeys, is_admin: user.role === 'admin' });
+    const revokedPermissions = parseJsonArray(user.revoked_permissions);
+    const effectivePermissions = user.role === 'admin'
+      ? allPermissions.map(permission => permission.key).filter((key) => !revokedPermissions.includes(key))
+      : userPermKeys;
+    res.json({ user, all_permissions: allPermissions, user_permissions: effectivePermissions, is_admin: user.role === 'admin', revoked_permissions: revokedPermissions });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'خطأ في استرجاع الصلاحيات' });
   }
 });
 
-router.put('/users/:id/permissions', adminMiddleware, async (req, res) => {
+router.put('/users/:id/permissions', hasPermission('manage_user_permissions'), async (req, res) => {
   try {
     const { permissions } = req.body;
     if (!Array.isArray(permissions)) return res.status(400).json({ error: 'قائمة صلاحيات غير صالحة' });
     const user = await db.prepare('SELECT role FROM users WHERE id = ?').get(req.params.id);
     if (!user) return res.status(404).json({ error: 'المستخدم غير موجود' });
-    if (user.role === 'admin') return res.status(400).json({ error: 'الأدمن يملك جميع الصلاحيات تلقائياً' });
-    await db.prepare('DELETE FROM user_permissions WHERE user_id = ?').run(req.params.id);
-    for (const key of permissions) {
-      await db.prepare('INSERT INTO user_permissions (user_id, permission_key, granted_by) VALUES (?,?,?)').run(req.params.id, key, req.user.id);
+    if (user.role === 'admin') {
+      const allPermissions = await db.prepare('SELECT key FROM permissions').all();
+      const allKeys = allPermissions.map(permission => permission.key);
+      const revokedPermissions = allKeys.filter((key) => !permissions.includes(key));
+      await db.prepare('UPDATE users SET revoked_permissions = ? WHERE id = ?').run(JSON.stringify(revokedPermissions), req.params.id);
+    } else {
+      await db.prepare('DELETE FROM user_permissions WHERE user_id = ?').run(req.params.id);
+      for (const key of permissions) {
+        await db.prepare('INSERT INTO user_permissions (user_id, permission_key, granted_by) VALUES (?,?,?)').run(req.params.id, key, req.user.id);
+      }
+      await db.prepare('UPDATE users SET revoked_permissions = ? WHERE id = ?').run('[]', req.params.id);
     }
     res.json({ message: 'تم تحديث صلاحيات المستخدم' });
   } catch (err) {
@@ -628,8 +931,20 @@ router.put('/users/:id/permissions', adminMiddleware, async (req, res) => {
   }
 });
 
-router.get('/users/:id/permissions-summary', adminMiddleware, async (req, res) => {
+router.get('/users/:id/permissions-summary', hasPermission('manage_user_permissions'), async (req, res) => {
   try {
+    const user = await db.prepare('SELECT id, role, revoked_permissions FROM users WHERE id = ?').get(req.params.id);
+    if (!user) return res.status(404).json({ error: 'المستخدم غير موجود' });
+    const allPermissions = await db.prepare('SELECT key, label, category FROM permissions ORDER BY category, label').all();
+    if (user.role === 'admin') {
+      const revokedPermissions = parseJsonArray(user.revoked_permissions);
+      res.json(allPermissions.map((permission) => ({
+        ...permission,
+        is_revoked: revokedPermissions.includes(permission.key),
+      })));
+      return;
+    }
+
     const perms = await db.prepare(`
       SELECT p.key, p.label, p.category, up.granted_at
       FROM user_permissions up JOIN permissions p ON up.permission_key=p.key
@@ -643,7 +958,7 @@ router.get('/users/:id/permissions-summary', adminMiddleware, async (req, res) =
 });
 
 // ===== DELETE REQUESTS =====
-router.get('/delete-requests', adminMiddleware, async (req, res) => {
+router.get('/delete-requests', hasPermission('delete_requests'), async (req, res) => {
   try {
     const requests = await db.prepare(`
       SELECT r.id, r.company_name, r.owner_name, r.owner_phone, r.entity_type, r.delete_reason, r.updated_at,
@@ -658,7 +973,7 @@ router.get('/delete-requests', adminMiddleware, async (req, res) => {
   }
 });
 
-router.post('/requests/:id/approve-delete', adminMiddleware, async (req, res) => {
+router.post('/requests/:id/approve-delete', hasPermission('delete_requests'), async (req, res) => {
   try {
     const request = await db.prepare("SELECT * FROM requests WHERE id=? AND status='delete_requested'").get(req.params.id);
     if (!request) return res.status(404).json({ error: 'الطلب غير موجود أو لم يُطلب حذفه' });
@@ -670,7 +985,7 @@ router.post('/requests/:id/approve-delete', adminMiddleware, async (req, res) =>
   }
 });
 
-router.post('/requests/:id/reject-delete', adminMiddleware, async (req, res) => {
+router.post('/requests/:id/reject-delete', hasPermission('delete_requests'), async (req, res) => {
   try {
     const request = await db.prepare('SELECT * FROM requests WHERE id=?').get(req.params.id);
     if (!request) return res.status(404).json({ error: 'الطلب غير موجود' });
@@ -703,8 +1018,6 @@ router.get('/brokers', adminMiddleware, async (req, res) => {
 
 // ===== CONTRACTS =====
 const multer = require('multer');
-const path = require('path');
-const fs = require('fs');
 
 const contractStorage = multer.diskStorage({
   destination: (req, file, cb) => {
@@ -782,7 +1095,7 @@ router.post('/requests/:id/upload-funding-contract', adminMiddleware, contractUp
 });
 
 // ===== PERFORMANCE =====
-router.get('/performance', adminMiddleware, async (req, res) => {
+router.get('/performance', hasPermission('view_performance'), async (req, res) => {
   try {
     const { month } = req.query;
     let dateFilter = '';
@@ -823,7 +1136,7 @@ router.get('/performance', adminMiddleware, async (req, res) => {
   }
 });
 
-router.get('/performance/:userId', adminMiddleware, async (req, res) => {
+router.get('/performance/:userId', hasPermission('view_performance'), async (req, res) => {
   try {
     const { month } = req.query;
     const user = await db.prepare('SELECT id, name, role, partner_type, phone, status, created_at FROM users WHERE id=?').get(req.params.userId);
@@ -857,10 +1170,10 @@ router.get('/dashboard-stats', adminMiddleware, async (req, res) => {
     const thisYear = now.getFullYear().toString();
 
     const [thisRev, lastRev, ytd, pipelineRow, stages, pendingUsersRow, missingDocsRow, overdueRow] = await Promise.all([
-      db.prepare("SELECT COALESCE(SUM(commission_amount),0) as r, COUNT(*) as c FROM requests WHERE status='fees_received' AND TO_CHAR(updated_at,'YYYY-MM')=?").get(thisMonth),
-      db.prepare("SELECT COALESCE(SUM(commission_amount),0) as r FROM requests WHERE status='fees_received' AND TO_CHAR(updated_at,'YYYY-MM')=?").get(lastMonth),
-      db.prepare("SELECT COALESCE(SUM(commission_amount),0) as r, COUNT(*) as c FROM requests WHERE status='fees_received' AND TO_CHAR(updated_at,'YYYY')=?").get(thisYear),
-      db.prepare("SELECT COALESCE(SUM(commission_amount),0) as r FROM requests WHERE status NOT IN ('fees_received','rejected') AND commission_amount>0").get(),
+      db.prepare("SELECT COALESCE(SUM(COALESCE(net_revenue, commission_amount, 0)),0) as r, COUNT(*) as c FROM requests WHERE status IN ('transferred','fees_received') AND TO_CHAR(updated_at,'YYYY-MM')=?").get(thisMonth),
+      db.prepare("SELECT COALESCE(SUM(COALESCE(net_revenue, commission_amount, 0)),0) as r FROM requests WHERE status IN ('transferred','fees_received') AND TO_CHAR(updated_at,'YYYY-MM')=?").get(lastMonth),
+      db.prepare("SELECT COALESCE(SUM(COALESCE(net_revenue, commission_amount, 0)),0) as r, COUNT(*) as c FROM requests WHERE status IN ('transferred','fees_received') AND TO_CHAR(updated_at,'YYYY')=?").get(thisYear),
+      db.prepare("SELECT COALESCE(SUM(COALESCE(net_revenue, commission_amount, 0)),0) as r FROM requests WHERE status NOT IN ('transferred','fees_received','rejected') AND (COALESCE(net_revenue, commission_amount, 0)>0)").get(),
       db.prepare("SELECT status, COUNT(*) as count FROM requests GROUP BY status ORDER BY count DESC").all(),
       db.prepare("SELECT COUNT(*) as c FROM users WHERE status='pending'").get(),
       db.prepare("SELECT COUNT(*) as c FROM requests WHERE status='missing'").get(),
@@ -872,7 +1185,7 @@ router.get('/dashboard-stats', adminMiddleware, async (req, res) => {
     const topPerformers = await db.prepare(`
       SELECT u.id, u.name, u.role, COUNT(r.id) as total,
         SUM(CASE WHEN r.status IN ('approved','transferred','fees_received') THEN 1 ELSE 0 END) as approved,
-        COALESCE(SUM(CASE WHEN r.status='fees_received' THEN r.commission_amount ELSE 0 END),0) as revenue
+        COALESCE(SUM(CASE WHEN r.status IN ('transferred','fees_received') THEN COALESCE(r.net_revenue, r.commission_amount, 0) ELSE 0 END),0) as revenue
       FROM users u LEFT JOIN requests r ON u.id=r.user_id AND TO_CHAR(r.created_at,'YYYY-MM')=?
       WHERE u.role IN ('employee','partner') AND u.status='approved'
       GROUP BY u.id ORDER BY approved DESC, total DESC LIMIT 5
@@ -883,7 +1196,7 @@ router.get('/dashboard-stats', adminMiddleware, async (req, res) => {
       const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
       const m = d.toISOString().slice(0, 7);
       const [rev, newR] = await Promise.all([
-        db.prepare("SELECT COALESCE(SUM(commission_amount),0) as r, COUNT(*) as c FROM requests WHERE status='fees_received' AND TO_CHAR(updated_at,'YYYY-MM')=?").get(m),
+        db.prepare("SELECT COALESCE(SUM(COALESCE(net_revenue, commission_amount, 0)),0) as r, COUNT(*) as c FROM requests WHERE status IN ('transferred','fees_received') AND TO_CHAR(updated_at,'YYYY-MM')=?").get(m),
         db.prepare("SELECT COUNT(*) as c FROM requests WHERE TO_CHAR(created_at,'YYYY-MM')=?").get(m),
       ]);
       monthlyTrend.push({ month: m, revenue: rev.r, closed: rev.c, new_requests: newR.c });
@@ -891,7 +1204,7 @@ router.get('/dashboard-stats', adminMiddleware, async (req, res) => {
 
     const [teamTarget, teamActuals, recentRequests] = await Promise.all([
       db.prepare("SELECT COALESCE(SUM(target_requests),0) as tr, COALESCE(SUM(target_approved),0) as ta, COALESCE(SUM(target_revenue),0) as rv FROM targets WHERE month=?").get(thisMonth),
-      db.prepare("SELECT COUNT(*) as tr, SUM(CASE WHEN status IN ('approved','transferred','fees_received') THEN 1 ELSE 0 END) as ta, COALESCE(SUM(CASE WHEN status='fees_received' THEN commission_amount ELSE 0 END),0) as rv FROM requests WHERE TO_CHAR(created_at,'YYYY-MM')=?").get(thisMonth),
+      db.prepare("SELECT COUNT(*) as tr, SUM(CASE WHEN status IN ('approved','transferred','fees_received') THEN 1 ELSE 0 END) as ta, COALESCE(SUM(CASE WHEN status IN ('transferred','fees_received') THEN COALESCE(net_revenue, commission_amount, 0) ELSE 0 END),0) as rv FROM requests WHERE TO_CHAR(created_at,'YYYY-MM')=?").get(thisMonth),
       db.prepare(`SELECT r.id, r.company_name, r.status, r.funding_type, r.updated_at, r.commission_amount,
         u.name as user_name, fe.name as entity_name
         FROM requests r LEFT JOIN users u ON r.user_id=u.id LEFT JOIN funding_entities fe ON r.funding_entity_id=fe.id
@@ -914,14 +1227,14 @@ router.get('/dashboard-stats', adminMiddleware, async (req, res) => {
 });
 
 // ===== REPORTS =====
-router.get('/reports', adminMiddleware, async (req, res) => {
+router.get('/reports', hasPermission('view_reports'), async (req, res) => {
   try {
     const year = req.query.year || new Date().getFullYear().toString();
     const monthly = [];
     for (let m = 1; m <= 12; m++) {
       const month = `${year}-${String(m).padStart(2, '0')}`;
       const [closed, newR, approved] = await Promise.all([
-        db.prepare("SELECT COUNT(*) as c, COALESCE(SUM(commission_amount),0) as r FROM requests WHERE status='fees_received' AND TO_CHAR(updated_at,'YYYY-MM')=?").get(month),
+        db.prepare("SELECT COUNT(*) as c, COALESCE(SUM(COALESCE(net_revenue, commission_amount, 0)),0) as r FROM requests WHERE status IN ('transferred','fees_received') AND TO_CHAR(updated_at,'YYYY-MM')=?").get(month),
         db.prepare("SELECT COUNT(*) as c FROM requests WHERE TO_CHAR(created_at,'YYYY-MM')=?").get(month),
         db.prepare("SELECT COUNT(*) as c FROM requests WHERE status IN ('approved','transferred','fees_received') AND TO_CHAR(updated_at,'YYYY-MM')=?").get(month),
       ]);
@@ -931,19 +1244,19 @@ router.get('/reports', adminMiddleware, async (req, res) => {
       db.prepare("SELECT status, COUNT(*) as count FROM requests GROUP BY status ORDER BY count DESC").all(),
       db.prepare(`SELECT fe.name, COUNT(r.id) as total_sent,
         SUM(CASE WHEN r.status IN ('approved','transferred','fees_received') THEN 1 ELSE 0 END) as approved,
-        COALESCE(SUM(CASE WHEN r.status='fees_received' THEN r.commission_amount ELSE 0 END),0) as revenue
+        COALESCE(SUM(CASE WHEN r.status IN ('transferred','fees_received') THEN COALESCE(r.net_revenue, r.commission_amount, 0) ELSE 0 END),0) as revenue
         FROM funding_entities fe LEFT JOIN requests r ON r.funding_entity_id=fe.id
         GROUP BY fe.id HAVING COUNT(r.id)>0 ORDER BY approved DESC LIMIT 10`).all(),
       db.prepare(`SELECT u.name, u.role, COUNT(r.id) as total,
         SUM(CASE WHEN r.status IN ('approved','transferred','fees_received') THEN 1 ELSE 0 END) as approved,
         SUM(CASE WHEN r.status='rejected' THEN 1 ELSE 0 END) as rejected,
-        COALESCE(SUM(CASE WHEN r.status='fees_received' THEN r.commission_amount ELSE 0 END),0) as revenue
+        COALESCE(SUM(CASE WHEN r.status IN ('transferred','fees_received') THEN COALESCE(r.net_revenue, r.commission_amount, 0) ELSE 0 END),0) as revenue
         FROM users u LEFT JOIN requests r ON u.id=r.user_id AND TO_CHAR(r.created_at,'YYYY')=?
         WHERE u.role IN ('employee','partner') GROUP BY u.id ORDER BY approved DESC, total DESC LIMIT 10`).all(year),
-      db.prepare(`SELECT r.id, r.company_name, r.funding_type, r.commission_amount, r.updated_at,
+      db.prepare(`SELECT r.id, r.company_name, r.funding_type, COALESCE(r.net_revenue, r.commission_amount, 0) as commission_amount, r.updated_at,
         u.name as user_name, fe.name as entity_name
         FROM requests r LEFT JOIN users u ON r.user_id=u.id LEFT JOIN funding_entities fe ON r.funding_entity_id=fe.id
-        WHERE r.status='fees_received' AND TO_CHAR(r.updated_at,'YYYY')=? ORDER BY r.updated_at DESC`).all(year),
+        WHERE r.status IN ('transferred','fees_received') AND TO_CHAR(r.updated_at,'YYYY')=? ORDER BY r.updated_at DESC`).all(year),
     ]);
     res.json({ monthly, funnel, entities, top_users: topUsers, closed_deals: closedDeals });
   } catch (err) {
@@ -962,7 +1275,7 @@ router.get('/targets', adminMiddleware, async (req, res) => {
         db.prepare('SELECT * FROM targets WHERE user_id=? AND month=?').get(u.id, month),
         db.prepare(`SELECT COUNT(*) as requests,
           SUM(CASE WHEN status IN ('approved','transferred','fees_received') THEN 1 ELSE 0 END) as approved,
-          COALESCE(SUM(CASE WHEN status='fees_received' THEN commission_amount ELSE 0 END),0) as revenue
+          COALESCE(SUM(CASE WHEN status IN ('transferred','fees_received') THEN COALESCE(net_revenue, commission_amount, 0) ELSE 0 END),0) as revenue
           FROM requests WHERE user_id=? AND TO_CHAR(created_at,'YYYY-MM')=?`).get(u.id, month),
       ]);
       return { ...u, target: target || { target_requests: 0, target_approved: 0, target_revenue: 0 }, actual };
@@ -982,6 +1295,13 @@ router.put('/targets/:userId/:month', adminMiddleware, async (req, res) => {
       ON CONFLICT(user_id, month) DO UPDATE SET
         target_requests=EXCLUDED.target_requests, target_approved=EXCLUDED.target_approved, target_revenue=EXCLUDED.target_revenue`
     ).run(req.params.userId, req.params.month, target_requests || 0, target_approved || 0, target_revenue || 0, req.user.id);
+
+    await createNotification(req.params.userId, {
+      type: 'update',
+      title: 'تم تحديث هدفك الشهري',
+      body: `الشهر ${req.params.month}: طلبات ${target_requests || 0} - معتمد ${target_approved || 0} - إيراد ${target_revenue || 0}`,
+      link: '/dashboard',
+    });
     res.json({ message: 'تم حفظ الهدف' });
   } catch (err) {
     console.error(err);
@@ -1001,10 +1321,63 @@ router.delete('/targets/:userId/:month', adminMiddleware, async (req, res) => {
 
 router.put('/requests/:id/commission', adminMiddleware, async (req, res) => {
   try {
-    const amount = parseFloat(req.body.commission_amount);
-    if (isNaN(amount) || amount < 0) return res.status(400).json({ error: 'مبلغ غير صالح' });
-    await db.prepare('UPDATE requests SET commission_amount=? WHERE id=?').run(amount, req.params.id);
-    res.json({ message: 'تم تحديث العمولة', commission_amount: amount });
+    const fundingAmount = Number(req.body.funding_amount ?? req.body.total_funding_amount ?? req.body.amount ?? 0);
+    const operatingExpenses = Number(req.body.operating_expenses ?? req.body.operating_expense ?? 0);
+    const netRevenue = Number(req.body.net_revenue ?? ((fundingAmount || 0) - (operatingExpenses || 0)) ?? 0);
+    const explicitCommission = Number(req.body.commission_amount ?? req.body.revenue ?? 0);
+    const safeFundingAmount = Number.isFinite(fundingAmount) ? Math.max(0, fundingAmount) : 0;
+    const safeOperatingExpenses = Number.isFinite(operatingExpenses) ? Math.max(0, operatingExpenses) : 0;
+    const safeNetRevenue = Number.isFinite(netRevenue) ? Math.max(0, netRevenue) : 0;
+    const finalCommission = Number.isFinite(explicitCommission) && explicitCommission > 0
+      ? Math.max(0, explicitCommission)
+      : safeNetRevenue;
+
+    await db.prepare(`UPDATE requests SET
+      funding_amount = ?,
+      operating_expenses = ?,
+      net_revenue = ?,
+      commission_amount = ?
+      WHERE id = ?`).run(safeFundingAmount, safeOperatingExpenses, safeNetRevenue, finalCommission, req.params.id);
+
+    res.json({
+      message: 'تم تحديث البيانات المالية',
+      funding_amount: safeFundingAmount,
+      operating_expenses: safeOperatingExpenses,
+      net_revenue: safeNetRevenue,
+      commission_amount: finalCommission,
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.put('/requests/:id/financials', adminMiddleware, async (req, res) => {
+  try {
+    const fundingAmount = Number(req.body.funding_amount ?? 0);
+    const operatingExpenses = Number(req.body.operating_expenses ?? 0);
+    const safeFundingAmount = Number.isFinite(fundingAmount) ? Math.max(0, fundingAmount) : 0;
+    const safeOperatingExpenses = Number.isFinite(operatingExpenses) ? Math.max(0, operatingExpenses) : 0;
+    const safeNetRevenue = Math.max(0, safeFundingAmount - safeOperatingExpenses);
+    const commissionAmount = Number.isFinite(Number(req.body.commission_amount)) && Number(req.body.commission_amount) > 0
+      ? Math.max(0, Number(req.body.commission_amount))
+      : safeNetRevenue;
+
+    await db.prepare(`UPDATE requests SET
+      funding_amount = ?,
+      operating_expenses = ?,
+      net_revenue = ?,
+      commission_amount = ?,
+      updated_at = NOW()
+      WHERE id = ?`).run(safeFundingAmount, safeOperatingExpenses, safeNetRevenue, commissionAmount, req.params.id);
+
+    res.json({
+      message: 'تم حفظ البيانات المالية',
+      funding_amount: safeFundingAmount,
+      operating_expenses: safeOperatingExpenses,
+      net_revenue: safeNetRevenue,
+      commission_amount: commissionAmount,
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: err.message });
